@@ -1,0 +1,205 @@
+name: Build Muse AI 1-Billion Chain Studio Pro (Single-ZIP Auto-Managed Repo + Windows EXE)
+
+on:
+  push:
+    branches: [ "*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  prepare-bundle-and-manage-repo:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.prep.outputs.release_tag }}
+      bundle_zip: ${{ steps.prep.outputs.bundle_zip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Auto-Manage Single-Upload ZIP, Clean Repo Clutter & Create Release (Preserves All Past Releases!)
+        id: prep
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_NO: ${{ github.run_number }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -e
+
+          python3 - << 'EOF'
+          import json, os, urllib.request
+          tok = os.environ.get("GH_TOKEN", "")
+          repo = os.environ.get("REPO", "")
+          hdrs = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"}
+          try:
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/artifacts?per_page=100", headers=hdrs)
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  for a in json.loads(r.read().decode("utf-8", "replace")).get("artifacts", []):
+                      aid = a.get("id")
+                      if aid:
+                          dreq = urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/artifacts/{aid}", headers=hdrs, method="DELETE")
+                          try: urllib.request.urlopen(dreq, timeout=10)
+                          except Exception: pass
+          except Exception:
+              pass
+          EOF
+
+          BUNDLE_NAME=$(python3 - << 'EOF'
+          import os, re, glob, shutil, zipfile, subprocess
+
+          def ver_key(fn):
+              m = re.search(r'[vV](\d+)', fn)
+              return (int(m.group(1)) if m else 0, os.path.getmtime(fn))
+
+          all_zips = sorted(glob.glob("*.zip"), key=ver_key, reverse=True)
+          valid = []
+          for zp in all_zips:
+              try:
+                  with zipfile.ZipFile(zp, "r") as zf:
+                      if any("muse_chain_server.py" in n for n in zf.namelist()):
+                          valid.append(zp)
+              except Exception:
+                  pass
+
+          if not valid:
+              raise SystemExit("ERROR: Upload Muse_1B_Chain_V1_SINGLE_UPLOAD_BUNDLE.zip to repo root!")
+
+          keep = valid[0]
+
+          for zp in all_zips:
+              if zp != keep:
+                  subprocess.run(["git", "rm", "-f", "--ignore-unmatch", zp], check=False)
+                  if os.path.exists(zp): os.remove(zp)
+
+          for clutter in [
+              "pc_muse_studio", "__pycache__", "Muse_1B_Exports",
+              "WORKFLOW_MUSE_EXE_COPY_PASTE.yml", "WORKFLOW_BACKUP_COPY_PASTE.yml",
+              "muse_1b_workflow_main.yml"
+          ]:
+              if os.path.exists(clutter):
+                  subprocess.run(["git", "rm", "-rf", "--ignore-unmatch", clutter], check=False)
+                  shutil.rmtree(clutter, ignore_errors=True) if os.path.isdir(clutter) else os.remove(clutter)
+
+          with zipfile.ZipFile(keep, "r") as zf:
+              if "README.md" in zf.namelist():
+                  with open("README.md", "wb") as rf:
+                      rf.write(zf.read("README.md"))
+                  subprocess.run(["git", "add", "README.md"], check=False)
+
+          print(keep)
+          EOF
+          )
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: auto-manage single bundle ${BUNDLE_NAME} (preserving all releases) [skip ci]"
+            git push origin "HEAD:${BRANCH}" || true
+          fi
+
+          CUR_SHA=$(git rev-parse HEAD)
+          VER_NUM=$(echo "$BUNDLE_NAME" | grep -oE '[vV][0-9]+' | head -n 1 | tr 'V' 'v')
+          VER_NUM="${VER_NUM:-v1}"
+          TAG="muse-1b-${VER_NUM}-build-${RUN_NO}"
+          NOTES="### Muse AI 1-Billion Chain Studio Pro (${VER_NUM^^} — Build #${RUN_NO})
+          - **Single-Click Windows Desktop EXE**: \`Muse_1B_Chain_Studio_Pro.exe\`
+          - **Complete Portable PC .BAT + EXE Package**: \`Muse_1B_Chain_Studio_PC_BAT.zip\`
+          - **Direct Pure-OLED Dashboard Preview**: \`Muse_1B_Chain_Dashboard_Preview.html\`"
+
+          gh release create "$TAG" --repo "$REPO" --target "$CUR_SHA" --title "Muse AI 1-Billion Chain Studio Pro ${VER_NUM^^} (Build #${RUN_NO})" --notes "$NOTES"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "bundle_zip=$BUNDLE_NAME" >> "$GITHUB_OUTPUT"
+
+  build-muse-1b-windows-exe:
+    needs: [prepare-bundle-and-manage-repo]
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.prepare-bundle-and-manage-repo.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Extract Single-Upload Bundle ZIP, Compile Windows .EXE & Upload Release Assets
+        shell: python
+        run: |
+          import os, re, sys, time, glob, zipfile, subprocess
+
+          def ver_key(fn):
+              m = re.search(r'[vV](\d+)', fn)
+              return (int(m.group(1)) if m else 0, os.path.getmtime(fn))
+
+          extracted = False
+          for zp in sorted(glob.glob("*.zip"), key=ver_key, reverse=True):
+              try:
+                  with zipfile.ZipFile(zp, "r") as zf:
+                      if any("muse_chain_server.py" in n for n in zf.namelist()):
+                          print("Extracting Single-Upload Bundle:", zp, flush=True)
+                          zf.extractall(".")
+                          extracted = True
+                          break
+              except Exception:
+                  pass
+
+          if not extracted and not os.path.exists("pc_muse_studio/muse_chain_server.py"):
+              raise RuntimeError("Muse Single-Upload Bundle ZIP not found in repo root!")
+
+          pc_dir = os.path.abspath("pc_muse_studio")
+          subprocess.run([sys.executable, "-m", "pip", "install", "playwright", "pywebview", "pyinstaller"], check=True)
+
+          cmd = [
+              sys.executable, "-m", "PyInstaller",
+              "--noconfirm", "--onefile", "--windowed",
+              "--name", "Muse_1B_Chain_Studio_Pro",
+              "--icon", "app_icon.ico",
+              "--add-data", "muse_chain_ui.html;.",
+              "--collect-all", "playwright",
+              "muse_chain_server.py",
+          ]
+          res = subprocess.run(cmd, cwd=pc_dir, capture_output=True, text=True)
+          if res.returncode != 0:
+              print(res.stdout[-3500:], res.stderr[-3500:])
+              raise RuntimeError("PyInstaller EXE compilation failed")
+
+          exe_path = os.path.join(pc_dir, "dist", "Muse_1B_Chain_Studio_Pro.exe")
+          bat_zip = os.path.join(pc_dir, "dist", "Muse_1B_Chain_Studio_PC_BAT.zip")
+          html_preview = os.path.join(pc_dir, "dist", "Muse_1B_Chain_Dashboard_Preview.html")
+
+          with open(os.path.join(pc_dir, "muse_chain_ui.html"), "rb") as src_h, open(html_preview, "wb") as dst_h:
+              dst_h.write(src_h.read())
+
+          with zipfile.ZipFile(bat_zip, "w", zipfile.ZIP_DEFLATED) as wz:
+              wz.write(exe_path, "Muse_1B_Chain_Studio_Pro.exe")
+              for fn in (
+                  "START_MUSE_1B_CHAIN_STUDIO.bat",
+                  "START_SILENT_NO_CMD.vbs",
+                  "BUILD_WINDOWS_EXE_LOCALLY.bat",
+                  "OPEN_DIRECT_PREVIEW.html",
+                  "SAMPLE_ACCOUNTS_TEMPLATE.csv",
+                  "muse_chain_server.py",
+                  "muse_chain_ui.html",
+                  "app_icon.ico",
+              ):
+                  fp = os.path.join(pc_dir, fn)
+                  if os.path.exists(fp):
+                      wz.write(fp, fn)
+
+          repo = os.environ["REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          for asset in (exe_path, bat_zip, html_preview):
+              for attempt in range(1, 4):
+                  up = subprocess.run(["gh", "release", "upload", tag, asset, "--clobber", "--repo", repo], capture_output=True, text=True)
+                  if up.returncode == 0:
+                      print("Uploaded:", os.path.basename(asset), flush=True)
+                      break
+                  time.sleep(3 * attempt)
